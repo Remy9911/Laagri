@@ -1001,11 +1001,14 @@
   function fail3d() { V3.on = false; V3.state = "fail"; $("gl").classList.add("hidden"); if (S.mode === 0) { S.mode = 1; if (S.phase === "countdown" || S.phase === "race") endBattle(true); } renderPanel(); syncLobby(); }
   // sharper picture on fast computers, softer on slow ones: keeps the frame rate up
   function autoQuality(dt) {
-    if (TEST || document.hidden || dt > 0.25) return;
+    if (TEST && !QS.aq || document.hidden || dt > 0.25) return;
     V3.ft += (dt * 1000 - V3.ft) * 0.05; var max = Math.min(window.devicePixelRatio || 1, 1.5);
     if (V3.ft > 25) { V3.slow += dt; V3.fast = 0; } else if (V3.ft < 18) { V3.fast += dt; V3.slow = 0; } else { V3.slow = V3.fast = 0; }
-    if (V3.slow > 1.5 && V3.dpr > 0.5) { V3.dpr = Math.max(0.5, V3.dpr * 0.85); V3.slow = 0; V3.cap = V3.dpr; LK3D.resize(VW, VH, V3.dpr); }
-    else if (V3.fast > 8 && V3.dpr < Math.min(max, (V3.cap || 9) * 0.99)) { V3.dpr = Math.min(max, V3.dpr * 1.1); V3.fast = 0; LK3D.resize(VW, VH, V3.dpr); }
+    var key = S.phase + RV.length; if (key !== V3.key) { V3.key = key; V3.slow = V3.fast = 0; V3.probe = null; V3.lock = false; }
+    // a lower resolution only stays if it really made the game faster (otherwise the processor is the limit, not the graphics)
+    if (V3.probe) { V3.probe.t += dt; if (V3.probe.t > 2) { if (V3.ft > V3.probe.ft * 0.92) { V3.dpr = V3.probe.dpr; V3.lock = true; LK3D.resize(VW, VH, V3.dpr); } V3.probe = null; V3.slow = 0; } return; }
+    if (!V3.lock && V3.slow > 1.5 && V3.dpr > 0.6) { V3.probe = { t: 0, ft: V3.ft, dpr: V3.dpr }; V3.dpr = Math.max(0.6, V3.dpr * 0.8); LK3D.resize(VW, VH, V3.dpr); }
+    else if (V3.fast > 8 && V3.dpr < max) { V3.dpr = Math.min(max, V3.dpr * 1.15); V3.fast = 0; LK3D.resize(VW, VH, V3.dpr); }
   }
   function HGT(x, y) { return V3.on ? LK3D.height(x, y) : 0; }
   // camera maths shared by the elimination rule and the name tags. cam = {x,y,z,tx,ty,tz,fov}, z is up
@@ -1023,7 +1026,7 @@
     DPR = Math.min(window.devicePixelRatio || 1, 1.5);
     VW = window.innerWidth; VH = window.innerHeight;
     canvas.width = Math.round(VW * DPR); canvas.height = Math.round(VH * DPR);
-    if (V3.on) { V3.dpr = Math.min(DPR, V3.cap || 9); LK3D.resize(VW, VH, V3.dpr); }
+    if (V3.on) { V3.dpr = V3.dpr0 ? Math.min(DPR, V3.dpr) : DPR; V3.dpr0 = 1; LK3D.resize(VW, VH, V3.dpr); }
   }
   window.addEventListener("resize", resize); resize();
   function scale() { return VH / cam.viewH; }  // px per metre
