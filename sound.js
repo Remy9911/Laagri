@@ -71,6 +71,16 @@
     }
   }
 
+  var eng = [];
+  function makeEngine() {
+    var e = { o1: ctx.createOscillator(), o2: ctx.createOscillator(), o3: ctx.createOscillator(), f: ctx.createBiquadFilter(), g: ctx.createGain(), sg: ctx.createGain(), rg: ctx.createGain() };
+    e.p = ctx.createStereoPanner ? ctx.createStereoPanner() : null; var out = e.p || master; if (e.p) e.p.connect(master);
+    e.o1.type = "sawtooth"; e.o2.type = "sawtooth"; e.o3.type = "square"; e.f.type = "lowpass"; e.f.Q.value = 1.2; var m2 = ctx.createGain(); m2.gain.value = 0.42; var m3 = ctx.createGain(); m3.gain.value = 0.5;
+    e.o1.connect(e.f); e.o2.connect(m2); m2.connect(e.f); e.o3.connect(m3); m3.connect(e.f); e.f.connect(e.g); e.g.connect(out); e.g.gain.value = 0; e.sg.gain.value = 0; e.rg.gain.value = 0;
+    [["bandpass", 1350, 5, e.sg], ["lowpass", 420, 0.7, e.rg]].forEach(function (q) { var s = ctx.createBufferSource(); s.buffer = noiseBuf; s.loop = true; var fl = ctx.createBiquadFilter(); fl.type = q[0]; fl.frequency.value = q[1]; fl.Q.value = q[2]; s.connect(fl); fl.connect(q[3]); q[3].connect(out); s.start(); });
+    [e.o1, e.o2, e.o3].forEach(function (o) { o.start(); }); return e;
+  }
+
   root.LKSound = {
     start: function () {
       var c = ensure(); if (!c) return Promise.resolve(false);
@@ -89,6 +99,21 @@
       if (last[name] && now - last[name] < 0.06) return;
       last[name] = now;
       SFX[name](now + 0.005);
+    },
+    on: ok,
+    // up to four engines: [{rpm 0..1, gas 0..1, slip 0..1, rough 0..1, x -1..1}]
+    engines: function (list) {
+      if (!ok()) return; var t = ctx.currentTime, i;
+      for (i = 0; i < Math.max(list.length, eng.length); i++) {
+        var e = eng[i], d = list[i];
+        if (!e && d) e = eng[i] = makeEngine();
+        if (!d) { e.g.gain.setTargetAtTime(0, t, 0.08); e.sg.gain.setTargetAtTime(0, t, 0.05); e.rg.gain.setTargetAtTime(0, t, 0.05); continue; }
+        var f = 34 + d.rpm * 108, vol = 0.17 / Math.sqrt(list.length);
+        e.o1.frequency.setTargetAtTime(f, t, 0.03); e.o2.frequency.setTargetAtTime(f * 2.01, t, 0.03); e.o3.frequency.setTargetAtTime(f * 0.5, t, 0.03);
+        e.f.frequency.setTargetAtTime(260 + d.rpm * 1500 * (0.45 + 0.55 * d.gas), t, 0.05); e.g.gain.setTargetAtTime(vol * (0.45 + 0.55 * d.gas), t, 0.05);
+        e.sg.gain.setTargetAtTime(d.slip * 0.13 / Math.sqrt(list.length), t, 0.04); e.rg.gain.setTargetAtTime(d.rough * 0.16 / Math.sqrt(list.length), t, 0.06);
+        if (e.p) e.p.pan.setTargetAtTime(d.x * 0.6, t, 0.1);
+      }
     },
     music: function (on) { if (musicBus) musicBus.gain.value = on ? 0.16 : 0; }
   };

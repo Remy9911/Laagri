@@ -1,5 +1,6 @@
-/* Laagri Karts — TV screen (AirConsole screen.html)
-   Top-down party kart battle on real Laagri (Saue vald) streets.
+/* Laagri Rally — TV screen (AirConsole screen.html)
+   Two modes on real Laagri (Saue vald) streets: RALLY (split-screen race, realistic handling) and BATTLE (last car on screen).
+   3D world: view3d.js. If WebGL is missing, the battle still runs in the old top-down 2D view.
    Map: OpenStreetMap contributors (ODbL), see laagri-data.js. */
 (function () {
   "use strict";
@@ -39,6 +40,18 @@
     countdown: 3.0,
     regridCountdown: 2.2
   };
+  // Rally handling (metres, seconds, radians)
+  var RC = {
+    g: 9.81, a: 1.22, b: 1.33, iz: 1.45,        // axle distances, yaw inertia / mass
+    power: 235, amax: 9.2, drag: 0.0042, roll: 0.16,   // W/kg, launch limit, air and rolling drag  -> ~160 km/h flat out
+    brake: 0.98, hbrake: 5.2,
+    mu: [1.08, 1.06, 1.02, 0.60],                // grip by weather: summer, evening, night, winter
+    muOff: [0.74, 0.74, 0.72, 0.50],             // on the grass / pavement
+    B: 8.5, C: 1.45,                             // tyre curve
+    lockLow: 0.60, lockHigh: 0.085,              // steering lock at walking pace / at 45 m/s
+    finishWait: 45
+  };
+  var LAPS = [1, 2, 3];
 
   var TRACK_CFG = [
     { start: [180, -178] },   // Veskitammi Ring: grid on Veskitammi by Selver ABC, heading east
@@ -174,8 +187,25 @@
     runs.forEach(function (r, k) { if (r[1] - r[0] < 8 && runs.length > 2) { var prev = runs[(k - 1 + runs.length) % runs.length][2]; for (var j = r[0]; j < r[1]; j++) nm[j] = prev; } });
     var w = [];
     for (i = 0; i < n; i++) { var sum = 0; for (var k = -10; k <= 10; k++) sum += hw[(i + k + n) % n]; w.push(Math.max(3.3, sum / 21 + 0.4)); }
-    tr.street = nm; tr.w = w;
+    tr.street = nm; tr.w = w; tr.verge = CFG.VERGE;
     T = tr;
+    tr.near = function (x, y, r) { var o = T; T = tr; var q = nearestGlobal(x, y, r); T = o; return q; };
+    // curvature (1/m), corner list for the pace notes, and the highest sensible speed at every metre for each weather
+    var kap = [], k5; for (i = 0; i < n; i++) kap.push(angNorm(ang[(i + 3) % n] - ang[(i - 3 + n) % n]) / 12);
+    tr.kap = kap.map(function (q, i) { k5 = 0; for (var j = -2; j <= 2; j++) k5 += kap[(i + j + n) % n]; return k5 / 5; });
+    tr.vlim = RC.mu.map(function (mu) {
+      var v = tr.kap.map(function (q, i) { return Math.min(46, Math.sqrt(mu * 0.86 * RC.g / Math.max(1e-4, Math.abs(q) * Math.max(0.55, 1 - tr.w[i] * 0.035)))); });
+      for (var pass = 0; pass < 2; pass++) for (var i = n - 1; i >= 0; i--) { var nx = v[(i + 1) % n]; v[i] = Math.min(v[i], Math.sqrt(nx * nx + 2 * mu * 0.70 * RC.g * 2)); }
+      return v;
+    });
+    tr.notes = [];
+    for (i = 0; i < n; i++) {
+      if (Math.abs(tr.kap[i]) < 0.011) continue;
+      var sg0 = tr.kap[i] > 0 ? 1 : -1, j0 = i, tot = 0, mx = 0;
+      while (j0 < n && tr.kap[j0] * sg0 > 0.008) { tot += Math.abs(tr.kap[j0]) * 2; mx = Math.max(mx, Math.abs(tr.kap[j0])); j0++; }
+      if (tot > 0.30) { var rad = 1 / mx, sev = tot > 2.4 && rad < 16 ? 0 : rad < 14 ? 1 : rad < 20 ? 2 : rad < 30 ? 3 : rad < 48 ? 4 : rad < 80 ? 5 : 6; tr.notes.push({ s: s[i], e: s[Math.min(n - 1, j0)], dir: sg0, sev: sev, tot: tot }); }
+      i = Math.max(i, j0);
+    }
     decorateTrack(tr);
     TRACK_CACHE[ti] = tr;
     return tr;
@@ -369,6 +399,10 @@
     nextTrack: 0,
     lenIdx: LK.DEFAULT_LENGTH,
     cpuMode: 1,              // 0 off, 1 fill to 4, 2 fill to 8
+    mode: 0,                 // 0 rally, 1 battle
+    wx: 0,                   // host choice: 0 surprise, 1 summer, 2 evening, 3 night, 4 winter
+    cond: 0,                 // weather of this race: 0 summer, 1 evening, 2 night, 3 winter
+    laps: 2, raceT: 0, endT: 0, firstFin: 0,
     timeLeft: 0,
     heat: 0,
     heatTime: 0,
@@ -414,8 +448,8 @@
     var sl = LK.SLOTS[o.slot];
     return {
       device: o.device, cpu: !!o.cpu, slot: o.slot, name: o.name, color: sl.color, dark: sl.dark,
-      ready: false, vote: -1, wins: 0, surv: 0, battleWins: o.battleWins || 0, joinedAt: joinCounter++,
-      inp: { l: 0, r: 0, b: 0 }, useQ: false, item: null, car: null, waiting: false
+      ready: false, vote: -1, wins: 0, surv: 0, battleWins: o.battleWins || 0, joinedAt: joinCounter++, accent: sl.accent,
+      inp: { l: 0, r: 0, b: 0, s: 0, h: 0 }, view: 0, cm: null, useQ: false, item: null, car: null, waiting: false
     };
   }
 
@@ -451,7 +485,7 @@
     toast(p.name + " left", "#8aa0b8");
     if (S.phase === "countdown" || S.phase === "race" || S.phase === "heatend") {
       if (!humans().length) { endBattle(true); return; }
-      if (cars.length < 2) { endBattle(false); return; }
+      if (cars.length < 2 && !rally()) { endBattle(false); return; }
     }
     renderPanel(); syncAll();
     retryPending();
@@ -471,13 +505,17 @@
         if (p !== hostOf()) break;
         if (typeof d.len === "number" && d.len >= 0 && d.len < LK.LENGTHS.length) S.lenIdx = d.len;
         if (typeof d.cpu === "number" && d.cpu >= 0 && d.cpu <= 2) S.cpuMode = d.cpu;
+        if ((d.mode === 0 || d.mode === 1) && (V3.on || d.mode === 1)) S.mode = d.mode;
+        if (typeof d.wx === "number" && d.wx >= 0 && d.wx <= 4) S.wx = d.wx | 0;
         renderPanel(); syncLobby(); maybeStart(); break;
       case "ready":
         if (S.phase === "lobby" || S.phase === "results") { p.ready = true; renderPanel(); syncLobby(); maybeStart(); }
         break;
       case "in":
-        p.inp.l = d.l ? 1 : 0; p.inp.r = d.r ? 1 : 0; p.inp.b = d.b ? 1 : 0; break;
+        p.inp.l = d.l ? 1 : 0; p.inp.r = d.r ? 1 : 0; p.inp.b = d.b ? 1 : 0;
+        p.inp.s = typeof d.s === "number" && isFinite(d.s) ? clamp(d.s, -1, 1) : (p.inp.r - p.inp.l); p.inp.h = d.h ? 1 : 0; break;
       case "use": p.useQ = true; break;
+      case "cam": p.view = (p.view + 1) % 3; break;
     }
   }
 
@@ -489,11 +527,12 @@
     if (best > 0) S.nextTrack = bi;
     return counts;
   }
-  function minHumans() { return S.cpuMode > 0 ? 1 : 2; }
+  function minHumans() { return S.cpuMode > 0 || rally() ? 1 : 2; }
   function maybeStart() {
     if (S.phase !== "lobby" && S.phase !== "results") return;
     var hs = humans();
     if (hs.length < minHumans()) return;
+    if (V3.state === "loading") { setTimeout(maybeStart, 400); return; }
     if (hs.every(function (p) { return p.ready; })) startBattle();
   }
 
@@ -503,13 +542,14 @@
     var msg = {
       t: "view", view: "lobby", name: p.name, color: p.color, dark: p.dark, slot: p.slot, ready: p.ready,
       vote: p.vote, counts: counts, next: S.nextTrack, host: host === p, hostName: host ? host.name : "",
-      len: S.lenIdx, cpu: S.cpuMode, bw: p.battleWins, need: minHumans(), players: humans().length
+      len: S.lenIdx, cpu: S.cpuMode, bw: p.battleWins, need: minHumans(), players: humans().length,
+      mode: S.mode, wx: S.wx, can3d: V3.on || V3.state === "loading"
     };
     if (S.phase === "results" && S.results) {
-      msg.results = S.results.rows.map(function (r) { return { n: r.name, c: r.color, w: r.wins, me: r.p === p, cpu: r.cpu }; });
+      msg.results = S.results.rows.map(function (r) { return { n: r.name, c: r.color, w: S.results.rally ? r.txt : r.wins, me: r.p === p, cpu: r.cpu }; });
       var mine = S.results.rows.filter(function (r) { return r.p === p; })[0];
-      var someone = S.results.rows.length && S.results.rows[0].wins > 0;
-      msg.title = !someone || !mine ? "Battle over" : mine.place === 1 ? "You won the battle!" : "You finished #" + mine.place;
+      var someone = S.results.rows.length && (S.results.rally || S.results.rows[0].wins > 0);
+      msg.title = !someone || !mine ? (S.results.rally ? "Race over" : "Battle over") : mine.place === 1 ? (S.results.rally ? "You won the rally!" : "You won the battle!") : "You finished #" + mine.place;
       msg.won = !!(someone && mine && mine.place === 1);
       msg.track = S.trackIdx;
     }
@@ -520,7 +560,9 @@
       t: "view", view: "race", name: p.name, color: p.color, dark: p.dark, slot: p.slot, item: p.item,
       out: !!(p.car && !p.car.alive) || false, waiting: !!p.waiting, wins: p.wins, heat: S.heat, track: S.trackIdx,
       heatend: S.phase === "heatend", wonHeat: S.phase === "heatend" && S.lastWinner === p,
-      winnerName: S.phase === "heatend" && S.lastWinner ? S.lastWinner.name : ""
+      winnerName: S.phase === "heatend" && S.lastWinner ? S.lastWinner.name : "",
+      mode: S.mode, laps: S.laps, lap: p.car && rally() ? clamp(p.car.lap + 1, 1, S.laps) : 0, pos: p.car ? p.car.pos || 0 : 0, of: cars.length,
+      fin: p.car && p.car.fin ? fmtMs(p.car.fin) : ""
     };
   }
   function sync(p) {
@@ -545,9 +587,14 @@
     }
     S.trackIdx = S.nextTrack;
     buildTrack(S.trackIdx);
-    prefetchTrack(T);
+    if (!V3.on) { S.mode = 1; prefetchTrack(T); }
+    S.cond = V3.on ? (S.wx ? S.wx - 1 : [0, 0, 1, 2, 3, 3][Math.floor(Math.random() * 6)]) : 0;
+    if (V3.on) { set3dTrack(); LK3D.clearSkids(); }
     players.forEach(function (p) { p.wins = 0; p.surv = 0; p.ready = false; p.item = null; p.waiting = false; p.vote = -1; if (p.ai) p.ai.itemT = 0; });
     S.timeLeft = LK.LENGTHS[S.lenIdx] * 60;
+    S.laps = LAPS[S.lenIdx]; S.raceT = 0; S.endT = 0; S.firstFin = 0;
+    if (rally()) { startRally(); return; }
+    leaveRallyHud();
     S.heat = 0; S.finalHeat = false; S.results = null; S.lastWinner = null;
     oils = []; rockets = []; parts = []; skids = [];
     gridAt(0, true);
@@ -574,28 +621,29 @@
     });
     if (first) list.sort(function () { return Math.random() - 0.5; });
     cars = list;
-    prog = straightAt(prog);
+    if (!rally()) prog = straightAt(prog);
     var gw = T.w[trackPoint(prog).i];
     var perRow = list.length > 4 && gw >= 3.6 ? 3 : 2;
     list.forEach(function (p, k) {
       var row = Math.floor(k / perRow), col = k % perRow;
-      var tp = trackPoint(prog - 6 - row * 5);
+      var rowD = rally() ? 7.5 : 5, tp = trackPoint(prog - 6 - row * rowD);
       var w = T.w[tp.i];
       var lat = perRow === 3 ? (col - 1) * w * 0.6 : (col ? 0.42 : -0.42) * w;
       if (row % 2) lat += perRow === 3 ? 0.6 : 0;
       p.car = {
         x: tp.x + T.nx[tp.i] * lat, y: tp.y + T.ny[tp.i] * lat, h: tp.a, vx: 0, vy: 0,
-        idx: tp.i, lap: Math.floor((prog - 6 - row * 5) / T.L), prog: 0, lat: lat,
+        idx: tp.i, lap: Math.floor((prog - 6 - row * rowD) / T.L), prog: 0, lat: lat,
         boostT: 0, boostMul: 1, shieldT: 0, spinT: 0, offT: 0, alive: true, dangerT: 0, steer: 0, hitT: 0
       };
       updateProgress(p.car, true);
-      var want = prog - 6 - row * 5, dl = Math.round((want - p.car.prog) / T.L);
+      var want = prog - 6 - row * rowD, dl = Math.round((want - p.car.prog) / T.L);
       if (dl) { p.car.lap += dl; p.car.prog += dl * T.L; }
       p.useQ = false; p.item = null;
       if (p.ai) { p.ai.lane = lat / Math.max(1, w - 1.1); p.ai.laneT = rnd(2.5, 4); }
     });
     var cp = trackPoint(prog);
     cam.x = cp.x; cam.y = cp.y; cam.viewH = viewTarget(); cam.zoom = CFG.viewH / cam.viewH;
+    cam.dir = null; players.forEach(function (p) { p.cm = null; });
   }
 
   function setPhase(ph, t) { S.phase = ph; S.phaseT = t || 0; }
@@ -617,6 +665,7 @@
     p.surv += Math.max(0, cars.length - alive - 1);
     var s0 = scale(), hw0 = VW / 2 / s0 * 0.8, hh0 = VH / 2 / s0 * 0.75;
     var ex = clamp(c.x, cam.x - hw0, cam.x + hw0), ey = clamp(c.y, cam.y - hh0, cam.y + hh0);
+    if (V3.on) { ex = lerp(c.x, cam.x, 0.12); ey = lerp(c.y, cam.y, 0.12); }
     burst(ex, ey, p.color, 30, 16); burst(ex, ey, "#ffffff", 12, 10); ring(ex, ey, p.color, 7, 0.5);
     popText(ex, ey, p.name + " OUT", p.color); shake(5);
     toast(p.name + (why === "behind" ? " fell too far behind" : " is out!"), p.color);
@@ -642,8 +691,9 @@
     var rows = players.map(function (p) { return { p: p, name: p.name, color: p.color, wins: p.wins, surv: p.surv, cpu: p.cpu }; });
     rows.sort(function (a, b) { return (b.wins - a.wins) || (b.surv - a.surv); });
     rows.forEach(function (r, i) { r.place = i + 1; });
-    if (!aborted && rows.length && rows[0].wins > 0) { rows[0].p.battleWins++; }
-    S.results = { rows: rows, aborted: aborted, track: S.trackIdx };
+    if (!aborted && !rally() && rows.length && rows[0].wins > 0) { rows[0].p.battleWins++; }
+    if (rally()) rows = rallyRows();
+    S.results = { rows: rows, aborted: aborted, track: S.trackIdx, rally: rally(), laps: S.laps, cond: S.cond };
     S.battles++;
     // CPUs leave after the battle
     players.filter(function (p) { return p.cpu; }).forEach(removePlayer);
@@ -936,14 +986,48 @@
 
   // ------------------------------------------------------------------ camera, elimination
   var canvas = $("game"), g = canvas.getContext("2d"), DPR = 1, VW = 0, VH = 0;
+  // --- 3D view: on when WebGL works and the car model has loaded
+  var V3 = { on: false, state: "off", dpr: 1, slow: 0, fast: 0, ft: 16, last: 0 };
+  function use3d() { return V3.on; }
+  function rally() { return S.mode === 0 && V3.on; }
+  function init3d() {
+    if (QS.view === "2d" || !window.LK3D || !window.LAAGRI_3D) { V3.state = "fail"; return; }
+    V3.state = "loading";
+    try {
+      LK3D.init($("gl"), MAP).then(function () { V3.on = true; V3.state = "on"; $("gl").classList.remove("hidden"); resize(); renderPanel(); syncLobby(); }, function () { fail3d(); });
+      $("gl").addEventListener("webglcontextlost", function (e) { e.preventDefault(); fail3d(); });
+    } catch (e) { fail3d(); }
+  }
+  function fail3d() { V3.on = false; V3.state = "fail"; $("gl").classList.add("hidden"); if (S.mode === 0) { S.mode = 1; if (S.phase === "countdown" || S.phase === "race") endBattle(true); } renderPanel(); syncLobby(); }
+  // sharper picture on fast computers, softer on slow ones: keeps the frame rate up
+  function autoQuality(dt) {
+    if (TEST || document.hidden || dt > 0.25) return;
+    V3.ft += (dt * 1000 - V3.ft) * 0.05; var max = Math.min(window.devicePixelRatio || 1, 1.5);
+    if (V3.ft > 25) { V3.slow += dt; V3.fast = 0; } else if (V3.ft < 18) { V3.fast += dt; V3.slow = 0; } else { V3.slow = V3.fast = 0; }
+    if (V3.slow > 1.5 && V3.dpr > 0.5) { V3.dpr = Math.max(0.5, V3.dpr * 0.85); V3.slow = 0; V3.cap = V3.dpr; LK3D.resize(VW, VH, V3.dpr); }
+    else if (V3.fast > 8 && V3.dpr < Math.min(max, (V3.cap || 9) * 0.99)) { V3.dpr = Math.min(max, V3.dpr * 1.1); V3.fast = 0; LK3D.resize(VW, VH, V3.dpr); }
+  }
+  function HGT(x, y) { return V3.on ? LK3D.height(x, y) : 0; }
+  // camera maths shared by the elimination rule and the name tags. cam = {x,y,z,tx,ty,tz,fov}, z is up
+  function projector(c, w, h, ox, oy) {
+    var fx = c.tx - c.x, fy = c.ty - c.y, fz = c.tz - c.z, l = Math.hypot(fx, fy, fz); fx /= l; fy /= l; fz /= l;
+    var rl = Math.hypot(fx, fy), rx = -fy / rl, ry = fx / rl, ux = -fz * fx / rl, uy = -fz * fy / rl, uz = rl;
+    var f = 1 / Math.tan(c.fov * Math.PI / 360), as = w / h;
+    return function (x, y, z) {
+      var dx = x - c.x, dy = y - c.y, dz = z - c.z, d = dx * fx + dy * fy + dz * fz, r = dx * rx + dy * ry, u = dx * ux + dy * uy + dz * uz;
+      var nx = r * f / as / Math.max(0.01, d), ny = u * f / Math.max(0.01, d);
+      return { d: d, nx: nx, ny: ny, x: ox + (nx * 0.5 + 0.5) * w, y: oy + (0.5 - ny * 0.5) * h, s: f * h / 2 / Math.max(0.5, d), on: d > 0.5 && Math.abs(nx) <= 1 && Math.abs(ny) <= 1 };
+    };
+  }
   function resize() {
     DPR = Math.min(window.devicePixelRatio || 1, 1.5);
     VW = window.innerWidth; VH = window.innerHeight;
     canvas.width = Math.round(VW * DPR); canvas.height = Math.round(VH * DPR);
+    if (V3.on) { V3.dpr = Math.min(DPR, V3.cap || 9); LK3D.resize(VW, VH, V3.dpr); }
   }
   window.addEventListener("resize", resize); resize();
   function scale() { return VH / cam.viewH; }  // px per metre
-  function toScreen(x, y) { var s = scale(); return { x: (x - cam.x) * s + VW / 2, y: (y - cam.y) * s + VH / 2 }; }
+  function toScreen(x, y, up) { if (V3.on && cam.proj) return cam.proj(x, y, HGT(x, y) + (up || 0)); var s = scale(); return { x: (x - cam.x) * s + VW / 2, y: (y - cam.y) * s + VH / 2 }; }
 
   function leaderOf() {
     var best = null;
@@ -967,7 +1051,7 @@
     a.forEach(function (p) { hi = Math.max(hi, p.car.prog); lo = Math.min(lo, p.car.prog); });
     var base = 60 + 4.5 * Math.min(8, a.length);
     var fit = (hi - lo) * 0.95 + 34;
-    var maxV = CFG.viewWide;
+    var maxV = CFG.viewWide; if (V3.on) { base = 44 + 2.6 * Math.min(8, a.length); fit = (hi - lo) * 1.75 + 24; }
     if (S.phase === "race" && cars.length > 1) maxV = lerp(CFG.viewWide, CFG.viewTight, clamp((S.heatTime - CFG.squeezeFrom) / CFG.squeezeOver, 0, 1));
     cam.limit = clamp((fit - maxV) / 25, 0, 1);       // >0 when the limit is what keeps the pack from fitting
     return clamp(Math.max(base, fit), CFG.viewMin, maxV);
@@ -985,6 +1069,17 @@
     var tx = L.car.x + T.tx[i] * lead, ty = L.car.y + T.ty[i] * lead;
     var k = snap ? 1 : 1 - Math.exp(-K * dt);
     cam.x += (tx - cam.x) * k; cam.y += (ty - cam.y) * k;
+    if (V3.on) battleCam(L, dt, snap);
+  }
+  // 3D battle camera: above and behind the leader, looking along the road
+  function battleCam(L, dt, snap) {
+    var back = trackPoint(L.car.prog - clamp(cam.viewH * 0.45, 18, 60)), lx = L.car.x + T.tx[L.car.idx] * 14, ly = L.car.y + T.ty[L.car.idx] * 14;
+    var want = Math.atan2(ly - back.y, lx - back.x);
+    if (cam.dir == null || snap) cam.dir = want; else cam.dir += angNorm(want - cam.dir) * (1 - Math.exp(-1.7 * dt));
+    var dx = Math.cos(cam.dir), dy = Math.sin(cam.dir), D = cam.viewH * 1.16, p = 0.90, fx = cam.x - dx * D * 0.02, fy = cam.y - dy * D * 0.02, h = HGT(fx, fy);
+    cam.hz = cam.hz == null || snap ? h : cam.hz + (h - cam.hz) * (1 - Math.exp(-2 * dt));
+    cam.c3 = { x: fx - dx * D * Math.cos(p), y: fy - dy * D * Math.cos(p), z: cam.hz + D * Math.sin(p), tx: fx, ty: fy, tz: cam.hz, fov: 44 };
+    cam.proj = projector(cam.c3, VW, VH, 0, 0);
   }
   function checkElims(dt) {
     var L = leaderOf(); if (!L) return;
@@ -994,6 +1089,7 @@
       var dx = Math.abs(c.x - cam.x), dy = Math.abs(c.y - cam.y);
       var off = dx > halfW + 0.5 || dy > halfH + 0.5;
       var near = dx > halfW * 0.84 || dy > halfH * 0.8;
+      if (V3.on && cam.proj) { var q3 = cam.proj(c.x, c.y, HGT(c.x, c.y) + 0.6); off = q3.d < 1 || Math.abs(q3.nx) > 1.01 || Math.abs(q3.ny) > 1.01; near = q3.d < 1 || Math.abs(q3.nx) > 0.86 || q3.ny < -0.74; }
       c.offT = off ? c.offT + dt : 0;
       if (near && !off) { c.dangerT += dt; if (c.dangerT > 0.25 && !c.warned) { c.warned = true; ev(p, "danger"); } } else { c.dangerT = 0; c.warned = false; }
       // catch-up boost: a kart about to drop off the back edge gets a short automatic burst
@@ -1013,6 +1109,7 @@
 
   // ------------------------------------------------------------------ fx
   function addSkid(c) {
+    if (V3.on) return;
     var fx = Math.cos(c.h), fy = Math.sin(c.h), rx = -fy, ry = fx;
     [-1, 1].forEach(function (s) { skids.push({ x: c.x - fx * 1.0 + rx * s * 0.6, y: c.y - fy * 1.0 + ry * s * 0.6, a: 1 }); });
     if (skids.length > 1600) skids.splice(0, skids.length - 1600);
@@ -1048,7 +1145,7 @@
     shakeAmt *= Math.exp(-7 * dt); if (shakeAmt < 0.2) shakeAmt = 0;
     texts.forEach(function (t) { t.t += dt; }); texts = texts.filter(function (t) { return t.t < 1.3; });
     rings.forEach(function (r) { r.t += dt; }); rings = rings.filter(function (r) { return r.t < r.dur; });
-    for (var i = 0; i < parts.length; i++) { var q = parts[i]; q.life -= dt; q.x += q.vx * dt; q.y += q.vy * dt; q.vx *= 0.94; q.vy *= 0.94; q.r += q.grow * dt; }
+    for (var i = 0; i < parts.length; i++) { var q = parts[i]; q.life -= dt; q.x += q.vx * dt; q.y += q.vy * dt; if (q.vz) { q.z += q.vz * dt; q.vz *= 0.985; if (q.z < 0.05) q.z = 0.05; } q.vx *= 0.94; q.vy *= 0.94; q.r += q.grow * dt; }
     parts = parts.filter(function (q) { return q.life > 0; });
     if (parts.length > 900) parts.splice(0, parts.length - 900);
   }
@@ -1169,6 +1266,7 @@
     pass("rgba(255,255,255,0.12)", -0.3, -0.3, 0.5);
   }
   function render(now) {
+    if (V3.on) { render3d(now); return; }
     sizeDim();
     var t0 = TEST ? performance.now() : 0;
     renderInner(now);
@@ -1281,10 +1379,15 @@
     tagBoxes = [];
     T.signs.forEach(function (sg) { if (Math.abs(sg.x - cam.x) < hw + 20 && Math.abs(sg.y - cam.y) < hh + 10) { var q = toScreen(sg.x, sg.y); tag(q.x, q.y, sg.name, "#1e5fb4", "#fff", fs * 1.1, true, false, true); } });
     MAP.pois.forEach(function (p) { if (Math.abs(p.x - cam.x) < hw + 20 && Math.abs(p.y - cam.y) < hh + 10) { var q = toScreen(p.x, p.y); landmark(q.x, q.y, p, fs); } });
+    overlays(now, s);
+  }
+  // name tags, item badges, floating texts and the red squeeze edge (2D and 3D battle)
+  function overlays(now, s) {
     // name pills above cars + danger rings
     cars.forEach(function (p) {
       var c = p.car; if (!c || !c.alive) return;
-      var q = toScreen(c.x, c.y);
+      var q = toScreen(c.x, c.y, 0.8 + (c.z || 0));
+      if (V3.on) { if (!q.on) return; s = q.s; }
       var fs2 = clamp(VH / 52, 13, 24);
       g.font = "700 " + fs2 + "px Fredoka, system-ui, sans-serif";
       var py = q.y - s * 2.4 - fs2 * 0.7;
@@ -1309,9 +1412,10 @@
     });
     // floating texts
     texts.forEach(function (t) {
-      var q = toScreen(t.x, t.y), f = t.t / 1.3, sz = clamp(VH / 30, 18, 40) * (t.t < 0.15 ? 0.6 + t.t / 0.15 * 0.6 : 1.2 - f * 0.2);
+      var q = toScreen(t.x, t.y, 1), f = t.t / 1.3, sz = clamp(VH / (V3.on ? 40 : 30), 16, 40) * (t.t < 0.15 ? 0.6 + t.t / 0.15 * 0.6 : 1.2 - f * 0.2);
       g.globalAlpha = f < 0.7 ? 1 : (1 - f) / 0.3;
       g.font = "700 " + Math.round(sz) + "px Fredoka, system-ui, sans-serif"; g.textAlign = "center"; g.textBaseline = "middle";
+      if (V3.on) { if (q.d < 1) return; s = q.s; }
       var yy = q.y - s * 3.5 - f * sz * 1.6;
       g.lineWidth = sz * 0.16; g.strokeStyle = "rgba(10,15,25,0.85)"; g.strokeText(t.text, q.x, yy);
       g.fillStyle = t.color; g.fillText(t.text, q.x, yy);
@@ -1324,7 +1428,7 @@
       grd.addColorStop(0, "rgba(255,40,60,0)"); grd.addColorStop(1, "rgba(255,40,60," + (0.35 * a) + ")");
       g.fillStyle = grd; g.fillRect(0, 0, VW, VH);
     }
-  }
+    }
 
   var tagBoxes = [];
   function tag(x, y, text, bg, fg, fs, sign, pill, avoid) {
@@ -1623,6 +1727,309 @@
     }
   }
 
+  // ================================================================== RALLY MODE
+  function fmtMs(t) { if (t == null) return "–"; var m = Math.floor(t / 60), s = t - m * 60; return m + ":" + (s < 10 ? "0" : "") + s.toFixed(2).replace(".", ","); }
+  var REC = {}; try { REC = JSON.parse(localStorage.getItem("laagri.rally.records") || "{}") || {}; } catch (e) { REC = {}; }
+  var RV = [];   // views of this frame: {x,y,w,h,p,cam}
+  function ord(n) { return n + (n === 1 ? "st" : n === 2 ? "nd" : n === 3 ? "rd" : "th"); }
+
+  function set3dTrack() { LK3D.setTrack(T, S.mode === 0 ? "rally" : "battle", hidden3d); }
+  // real buildings that would stand inside the race corridor are left out
+  function hidden3d(b) {
+    var t = b.pts.concat([b.c]);
+    for (var i = 0; i < t.length; i++) { var r = nearestGlobal(t[i][0], t[i][1], 40); if (r.i >= 0 && r.d < T.w[r.i] + CFG.VERGE + 0.25) return true; }
+    return false;
+  }
+  function startRally() {
+    S.heat = 0; S.finalHeat = false; S.results = null; S.lastWinner = null;
+    oils = []; rockets = []; parts = []; skids = [];
+    gridAt(0, true);
+    cars.forEach(function (p) {
+      var c = p.car; c.r = 0; c.lapT0 = 0; c.best = null; c.fin = null; c.stuckT = 0; c.wrongT = 0; c.gas = 0; c.steerA = 0; c.pos = 0;
+      if (p.ai) { p.ai.skill = rnd(0.86, 0.985); p.ai.lane = 0; }
+    });
+    setPhase("countdown", 3.6);
+    hidePanel(); $("hud").classList.remove("hidden"); buildMinimap();
+    banner(T.name, S.laps + (S.laps > 1 ? " laps · " : " lap · ") + LK.CONDS[S.cond].name, 2.4);
+    sfx("start"); if (window.LKSound) LKSound.music(false);
+    syncAll();
+  }
+  function rallyIdle(dt) { cars.forEach(function (p) { if (p.car) { p.car.gas += (0.55 - p.car.gas) * 3 * dt; p.car.r = 0; } }); }
+
+  // Bicycle model with a tyre curve per axle and a shared grip budget: it understeers when you arrive too fast,
+  // the tail steps out with the handbrake, and wet grass or snow has less grip.
+  function stepRally(p, dt) {
+    var c = p.car; if (!c) return; var inp = p.inp, auto = p.cpu || AUTOPILOT || c.fin != null;
+    if (auto) inp = aiRally(p, dt);
+    var fx = Math.cos(c.h), fy = Math.sin(c.h), rx = -fy, ry = fx, vf = c.vx * fx + c.vy * fy, vl = c.vx * rx + c.vy * ry, v = Math.hypot(vf, vl);
+    var off = Math.abs(c.lat) > T.w[c.idx], mu = off ? RC.muOff[S.cond] : RC.mu[S.cond];
+    // steering: less lock the faster you go, quick but not instant
+    var lock = Math.max(RC.lockHigh, RC.lockLow / (1 + Math.pow(Math.max(0, vf) / 11.5, 1.55)));
+    var beta = v > 5 ? Math.atan2(vl, Math.abs(vf)) : 0;
+    var want = clamp(inp.s || 0, -1, 1) * lock;
+    if (!auto && Math.abs(beta) > 0.12) want += clamp(beta * 0.55, -0.3, 0.3);          // light counter-steer help in a slide
+    if (inp.h) want *= 1.25;
+    c.steerA += clamp(want - c.steerA, -3.6 * dt, 3.6 * dt); c.steer = c.steerA / 0.42;
+    // engine and brakes
+    var lim = T.vlim[S.cond][(c.idx + 4) % T.n], gas = inp.g != null ? inp.g : 1;
+    if (!auto && vf > lim * 1.55) gas = 0.25;                                             // lifts for you when hopelessly fast
+    if (inp.b || inp.h) gas = 0;
+    c.gas += (gas - c.gas) * (1 - Math.exp(-9 * dt));
+    var Fmax = mu * RC.g, ax = Math.min(RC.amax * Math.min(1, mu / 0.95), RC.power / Math.max(6, Math.abs(vf))) * c.gas;
+    var bk = inp.b ? (vf > 0.4 ? RC.brake * Fmax : 0) : 0; if (inp.h && vf > 0.4) bk = Math.max(bk, RC.hbrake * Math.min(1, mu));
+    var lon = ax - bk;
+    // tyre forces per axle (per unit mass)
+    var af = Math.atan2(vl + RC.a * c.r, Math.max(2.2, Math.abs(vf))) - c.steerA, ar = Math.atan2(vl - RC.b * c.r, Math.max(2.2, Math.abs(vf)));
+    var useF = clamp(Math.abs(lon) * 0.55 / (Fmax * 0.5), 0, 0.93), useR = clamp(Math.abs(lon) * 0.45 / (Fmax * 0.5), 0, 0.93);
+    var capF = Fmax * 0.52 * Math.sqrt(1 - useF * useF * 0.8), capR = Fmax * 0.50 * Math.sqrt(1 - useR * useR * 0.8) * (inp.h ? 0.30 : 1.0);
+    var Ff = -capF * Math.sin(RC.C * Math.atan(RC.B * af)), Fr = -capR * Math.sin(RC.C * Math.atan(RC.B * 1.18 * ar));
+    var low = clamp(v / 4, 0, 1);
+    var axT = lon - Ff * Math.sin(c.steerA) * low - (RC.drag * vf * Math.abs(vf) + RC.roll * (off ? 7 : 1) * Math.sign(vf) * Math.min(1, Math.abs(vf)));
+    var ayT = Ff * Math.cos(c.steerA) + Fr;
+    vf += (axT + vl * c.r) * dt; vl += (ayT - vf * c.r) * dt;
+    c.r += (RC.a * Ff * Math.cos(c.steerA) - RC.b * Fr) / RC.iz * dt;
+    c.r *= Math.exp(-(inp.h ? 0.5 : 1.7) * dt);
+    if (Math.abs(beta) > 0.75 && v > 6) c.r *= Math.exp(-3.5 * dt);                        // no endless spins
+    if (low < 1) { var rk = vf * Math.tan(c.steerA) / (RC.a + RC.b); c.r = lerp(rk, c.r, low); vl *= Math.exp(-(1 - low) * 12 * dt); }
+    if (vf < 0 && !inp.b) vf += 6 * dt;
+    c.h += c.r * dt; fx = Math.cos(c.h); fy = Math.sin(c.h); rx = -fy; ry = fx;
+    c.vx = fx * vf + rx * vl; c.vy = fy * vf + ry * vl; c.x += c.vx * dt; c.y += c.vy * dt;
+    c.slip = Math.max(Math.abs(ar), Math.abs(af) * 0.7) * clamp(v / 8, 0, 1); c.brk = !!inp.b; c.hb = !!inp.h;
+    c.lonA = lerp(c.lonA || 0, axT, 0.08); c.latA = lerp(c.latA || 0, ayT, 0.08); c.off = off; c.spd = v;
+    if (c.hitT > 0) c.hitT -= dt;
+    updateProgress(c);
+    // tape fence and hay bales: scrape along, lose speed, nose is pushed back towards the road
+    var wall = wallAt(c.idx) - 0.75;
+    if (Math.abs(c.lat) > wall) {
+      var i = c.idx, sg = c.lat > 0 ? 1 : -1, ov = Math.abs(c.lat) - wall; c.x -= T.nx[i] * sg * ov; c.y -= T.ny[i] * sg * ov; c.lat = sg * wall;
+      var vn = (c.vx * T.nx[i] + c.vy * T.ny[i]) * sg, vt = c.vx * T.tx[i] + c.vy * T.ty[i];
+      if (vn > 0) {
+        c.vx -= T.nx[i] * sg * vn * 1.22; c.vy -= T.ny[i] * sg * vn * 1.22; var loss = 1 - clamp(vn * 0.018, 0.0, 0.35); c.vx *= loss; c.vy *= loss;
+        if (vn > 2.5) { sparks3(c.x + T.nx[i] * sg * 0.9, c.y + T.ny[i] * sg * 0.9, vn); }
+        if (vn > 4 && !(c.hitT > 0)) { c.hitT = 0.4; sfx("bump"); c.jolt = Math.min(1, vn / 14); ev(p, "bump", { v: Math.round(vn) }); }
+      }
+      c.vx *= Math.exp(-0.9 * dt); c.vy *= Math.exp(-0.9 * dt);
+      var da = angNorm(T.ang[i] + (vt < -1 ? Math.PI : 0) - c.h); c.r += da * 5.5 * dt; c.h += da * 1.4 * dt;
+    }
+    // wheels: smoke, dust, snow and black lines
+    wheelFx(c, dt, v, fx, fy, rx, ry, off);
+    // stuck or driving the wrong way -> back on the road
+    var fwd = c.vx * T.tx[c.idx] + c.vy * T.ty[c.idx], face = Math.cos(c.h - T.ang[c.idx]);
+    c.stuckT = v < 1.6 && !inp.b ? c.stuckT + dt : 0; c.wrongT = face < -0.25 && fwd < 2 ? c.wrongT + dt : 0;
+    if (S.raceT > 2 && (c.stuckT > 1.8 || c.wrongT > 2.4)) resetCar(p);
+    if (TEST) { DBG.stuckN = (DBG.stuckN || 0); DBG.vmaxR = Math.max(DBG.vmaxR || 0, v); if (off) DBG.offT = (DBG.offT || 0) + dt; DBG.drvT = (DBG.drvT || 0) + dt; }
+    // laps
+    if (c.fin == null) {
+      var done = Math.floor(c.prog / T.L); if (c.lapN == null) c.lapN = 0;
+      if (c.prog >= 0 && done > c.lapN) {
+        c.lapN = done; var lt = S.raceT - c.lapT0; c.lapT0 = S.raceT; if (c.best == null || lt < c.best) c.best = lt; c.lastLap = lt; c.lapShow = 3.5;
+        if (done >= S.laps) finishCar(p);
+        else { ev(p, "lap", { n: done + 1, of: S.laps, t: fmtMs(lt) }); sync(p); if (done === S.laps - 1 && !p.cpu) sfx("final"); }
+      }
+    }
+    if (c.lapShow > 0) c.lapShow -= dt;
+  }
+  function resetCar(p) {
+    var c = p.car, tp = trackPoint(c.prog + 3); c.x = tp.x; c.y = tp.y; c.h = tp.a; c.vx = Math.cos(tp.a) * 5; c.vy = Math.sin(tp.a) * 5; c.r = 0; c.steerA = 0; c.stuckT = c.wrongT = 0; c.ghost = 1.6; updateProgress(c); p.cm = null; c.sk = null;
+    if (TEST) DBG.stuckN = (DBG.stuckN || 0) + 1; ev(p, "reset");
+  }
+  function wheelFx(c, dt, v, fx, fy, rx, ry, off) {
+    var sl = c.slip > 0.17 && v > 5; c.bkT = c.brk && v > 8 ? (c.bkT || 0) + dt : 0; var bw = c.bkT > 0.22; if (sl || bw || c.hb && v > 4) c.skOn = 0.22; else c.skOn = (c.skOn || 0) - dt;
+    if (c.skOn > 0 && !off && S.cond !== 3) {
+      var now = []; [[-1.28, 0.79], [-1.28, -0.79]].forEach(function (o) { now.push(c.x + fx * o[0] + rx * o[1], c.y + fy * o[0] + ry * o[1]); });
+      if (c.sk) { if (Math.hypot(now[0] - c.sk[0], now[1] - c.sk[1]) > 0.55) { LK3D.skid(c.sk[0], c.sk[1], now[0], now[1], 0.11); LK3D.skid(c.sk[2], c.sk[3], now[2], now[3], 0.11); c.sk = now; } } else c.sk = now;
+    } else c.sk = null;
+    c.fxT = (c.fxT || 0) + dt; if (c.fxT < 0.028) return; c.fxT = 0;
+    var dust = off && v > 4, snow = S.cond === 3 && v > 6; if (!(dust || snow || sl || c.hb && v > 5)) return;
+    var col = S.cond === 3 ? "rgba(240,246,255,0.30)" : off ? "rgba(150,128,92,0.34)" : "rgba(205,208,212,0.24)";
+    [0.79, -0.79].forEach(function (o) {
+      if (Math.random() < 0.35) return;
+      parts.push({ x: c.x - fx * 1.5 + rx * o, y: c.y - fy * 1.5 + ry * o, vx: c.vx * 0.22 + rnd(-1, 1), vy: c.vy * 0.22 + rnd(-1, 1), z: 0.25, vz: rnd(0.5, 1.3), life: rnd(0.7, 1.3), max: 1.3, r: rnd(0.35, 0.6), col: col, grow: 1.5 });
+    });
+  }
+  function sparks3(x, y, v) { for (var i = 0; i < Math.min(8, 2 + v * 0.6); i++) { var a = Math.random() * 6.283, sp = rnd(2, 7); parts.push({ x: x, y: y, z: rnd(0.3, 0.8), vz: rnd(0, 3), vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: rnd(0.15, 0.4), max: 0.4, r: 0.07, col: Math.random() < 0.5 ? "#fff59d" : "#ffb300", grow: 0, glow: 1 }); } }
+
+  function aiRally(p, dt) {
+    var c = p.car, ai = p.ai || (p.ai = { lane: 0, laneT: 0, skill: 0.95 }), v = Math.hypot(c.vx, c.vy);
+    ai.laneT -= dt; if (ai.laneT <= 0) { ai.off = rnd(-0.35, 0.35); ai.laneT = rnd(1.5, 4); }
+    // racing line: wide in, clip the inside
+    var la = 5 + v * 0.46, ti = (c.idx + Math.round(la / 2)) % T.n, k1 = T.kap[ti], k2 = T.kap[(ti + Math.round(10 + v * 0.5)) % T.n];
+    var lane = clamp((k1 * 22 - k2 * 9), -0.72, 0.72) + (ai.off || 0) * 0.5;       // right-hand corner = positive curvature = inside on +n
+    // overtake: move over when somebody slower is right in front
+    cars.forEach(function (q) { if (q === p || !q.car) return; var d = q.car.prog - c.prog; if (d > 0 && d < 14 && q.car.spd < v + 1 && Math.abs(q.car.lat - c.lat) < 2.2) lane += q.car.lat > 0 ? -0.8 : 0.8; if (d > 0 && d < 5 + v * 0.22 && Math.abs(q.car.lat - c.lat) < 1.9 && q.car.spd < v - 0.5) ai.lift = 0.12; });
+    lane = clamp(lane, -0.85, 0.85) * Math.max(0.5, T.w[ti] - 1.0);
+    var tx = T.pts[ti][0] + T.nx[ti] * lane, ty = T.pts[ti][1] + T.ny[ti] * lane, da = angNorm(Math.atan2(ty - c.y, tx - c.x) - c.h);
+    var beta = v > 5 ? Math.atan2(-c.vx * Math.sin(c.h) + c.vy * Math.cos(c.h), Math.abs(c.vx * Math.cos(c.h) + c.vy * Math.sin(c.h))) : 0;
+    var lock = Math.max(RC.lockHigh, RC.lockLow / (1 + Math.pow(v / 11.5, 1.55)));
+    var s = clamp((2 * (RC.a + RC.b) * Math.sin(da) / la + beta * 0.5) / lock * 1.15, -1, 1);
+    // rubber band: gentle, so a good human can win and nobody is alone for long
+    var hs = cars.filter(function (q) { return !q.cpu && q.car && q.car.fin == null; }), band = 1;
+    if (p.cpu && hs.length) { var lead = hs.reduce(function (m, q) { return Math.max(m, q.car.prog); }, -1e9), d = c.prog - lead; band = clamp(1 - d * 0.0011, 0.80, 1.05); }
+    var lim = T.vlim[S.cond][(c.idx + Math.round(2 + v * 0.06)) % T.n] * ai.skill * band; if (c.fin != null) lim = Math.min(lim, 13);
+    if (ai.lift > 0) ai.lift -= dt; return { s: s, b: v > lim * 1.05 + (ai.bk ? 0.05 : 0.9) ? (ai.bk = 1) : (ai.bk = 0), h: 0, g: v > lim || ai.lift > 0 ? 0 : clamp((lim - v) * 0.6 + 0.15, 0, 1) };
+  }
+  function collideRally() {
+    for (var a = 0; a < cars.length; a++) for (var b = a + 1; b < cars.length; b++) {
+      var A = cars[a].car, B = cars[b].car; if (!A || !B || A.ghost > 0 || B.ghost > 0) continue;
+      if (Math.abs(A.x - B.x) > 5 || Math.abs(A.y - B.y) > 5) continue;
+      // two circles per car (front and rear half)
+      for (var i = -1; i <= 1; i += 2) for (var j = -1; j <= 1; j += 2) {
+        var ax = A.x + Math.cos(A.h) * i, ay = A.y + Math.sin(A.h) * i, bx = B.x + Math.cos(B.h) * j, by = B.y + Math.sin(B.h) * j, dx = bx - ax, dy = by - ay, d = Math.hypot(dx, dy), R = 1.92;
+        if (d >= R || d < 1e-4) continue; var nx = dx / d, ny = dy / d, o = (R - d) / 2; A.x -= nx * o; A.y -= ny * o; B.x += nx * o; B.y += ny * o;
+        var rv = (B.vx - A.vx) * nx + (B.vy - A.vy) * ny; if (rv >= 0) continue; var J = -1.18 * rv / 2; A.vx -= nx * J; A.vy -= ny * J; B.vx += nx * J; B.vy += ny * J;
+        A.r += (Math.cos(A.h) * i * -ny * J - Math.sin(A.h) * i * -nx * J) * 0.22; B.r += (Math.cos(B.h) * j * ny * J - Math.sin(B.h) * j * nx * J) * 0.22;
+        if (-rv > 3) { sfx("bump"); sparks3((ax + bx) / 2, (ay + by) / 2, -rv); [cars[a], cars[b]].forEach(function (q) { q.car.jolt = Math.min(1, -rv / 14); if (!(q.car.hitT > 0)) { q.car.hitT = 0.4; ev(q, "bump", { v: Math.round(-rv) }); } }); }
+      }
+    }
+  }
+  function order() { return cars.slice().sort(function (a, b) { var A = a.car, B = b.car; if (A.fin != null || B.fin != null) return (A.fin == null ? 1e9 : A.fin) - (B.fin == null ? 1e9 : B.fin); return B.prog - A.prog; }); }
+  function finishCar(p) {
+    var c = p.car; c.fin = S.raceT; c.place = cars.filter(function (q) { return q.car.fin != null; }).length;
+    if (!S.firstFin) S.firstFin = S.raceT;
+    if (c.place === 1) p.battleWins++;
+    toast(p.name + " finishes " + ord(c.place) + " · " + fmtMs(c.fin), p.color); sfx(c.place === 1 ? "champion" : "heatwin");
+    ev(p, "finish", { place: c.place, t: fmtMs(c.fin) }); sync(p);
+    // lap record per track (kept on this computer)
+    var key = LK.TRACKS[S.trackIdx].key; if (!p.cpu && c.best != null && !AUTOPILOT && (!REC[key] || c.best < REC[key].t)) { REC[key] = { t: +c.best.toFixed(2), n: p.name }; S.newRec = "New lap record: " + fmtMs(c.best) + " by " + p.name; try { localStorage.setItem("laagri.rally.records", JSON.stringify(REC)); } catch (e) {} }
+  }
+  function rallyRows() {
+    var o = order(), win = o.length && o[0].car ? o[0].car.fin : null;
+    return o.map(function (p, i) { var c = p.car, t = c.fin != null ? (i === 0 ? fmtMs(c.fin) : "+" + (c.fin - win).toFixed(2).replace(".", ",") + " s") : Math.max(1, Math.round(S.laps * T.L - c.prog)) + " m to go"; return { p: p, name: p.name, color: p.color, cpu: p.cpu, wins: 0, surv: 0, place: i + 1, txt: t, best: c.best }; });
+  }
+  function tickRally(dt) {
+    S.raceT += dt; S.heatTime += dt;
+    cars.forEach(function (p) { if (p.car.ghost > 0) p.car.ghost -= dt; stepRally(p, dt); });
+    collideRally(); stepParts(dt);
+    S.posT = (S.posT || 0) - dt;
+    if (S.posT <= 0) { S.posT = 0.25; order().forEach(function (p, i) { var c = p.car; if (c.pos !== i + 1) { c.pos = i + 1; if (!p.cpu && S.raceT > 1) ev(p, "pos", { n: c.pos, of: cars.length }); } }); }
+    // the end: every human home, or time out after the first finisher
+    var hs = cars.filter(function (p) { return !p.cpu; }), open = (hs.length ? hs : cars).filter(function (p) { return p.car.fin == null; });
+    if (!open.length) { S.endT += dt; if (S.endT > (hs.length ? 4 : 2)) finishRace(); }
+    else if (S.firstFin) { var left = Math.max(RC.finishWait, S.firstFin * 0.35) - (S.raceT - S.firstFin); S.cd = left; if (left <= 0) finishRace(); }
+  }
+  function finishRace() { S.newRec = S.newRec || null; var r = S.newRec; endBattle(false); if (S.results) S.results.record = r; S.newRec = null; S.cd = null; if (window.LKSound) { LKSound.music(true); LKSound.engines([]); } renderPanel(); }
+
+  // ------------------------------------------------------------------ cameras
+  function layout(n) { return n <= 1 ? [1, 1] : n === 2 ? [1, 2] : n <= 4 ? [2, 2] : n <= 6 ? [3, 2] : [4, 2]; }
+  function chaseCam(p, dt, aspect) {
+    var c = p.car, m = p.cm, v = Math.hypot(c.vx, c.vy), vd = v > 3 ? Math.atan2(c.vy, c.vx) : c.h, want = c.h + clamp(angNorm(vd - c.h), -0.7, 0.7) * 0.55;
+    if (Math.cos(vd - c.h) < 0) want = c.h;
+    var h0 = HGT(c.x, c.y) + (c.z || 0);
+    if (!m) m = p.cm = { a: c.h, z: h0, sh: 0, f: 0 };
+    m.a += angNorm(want - m.a) * (1 - Math.exp(-(p.view === 2 ? 30 : 6.5) * dt)); m.z += (h0 - m.z) * (1 - Math.exp(-9 * dt)); m.f += (v - m.f) * (1 - Math.exp(-2.5 * dt));
+    if (c.jolt) { m.sh = Math.max(m.sh, c.jolt); c.jolt = 0; } m.sh *= Math.exp(-6 * dt);
+    var j = m.sh * 0.22 + (c.off ? 0.018 : 0.004) * Math.min(1, v / 20), sx = rnd(-j, j), sz = rnd(-j, j), wide = clamp((1.7 - aspect) * 0.9, -0.6, 0.9), fov = (p.view === 2 ? 70 : 60) + clamp(m.f / 42, 0, 1) * 13 - (aspect > 2.4 ? 10 : 0);
+    if (p.view === 2) { var a2 = c.h, bx = c.x + Math.cos(a2) * 0.55, by = c.y + Math.sin(a2) * 0.55; return { x: bx, y: by, z: h0 + 1.42 + sz, tx: bx + Math.cos(a2) * 10, ty: by + Math.sin(a2) * 10, tz: HGT(c.x + Math.cos(a2) * 10, c.y + Math.sin(a2) * 10) + 0.9, fov: fov }; }
+    var D = (p.view === 1 ? 9.6 : 6.6) + m.f * 0.028 + wide, H = p.view === 1 ? 3.9 : 2.35, dx = Math.cos(m.a), dy = Math.sin(m.a), x = c.x - dx * D, y = c.y - dy * D, z = Math.max(m.z + H, HGT(x, y) + 1.1);
+    return { x: x - dy * sx, y: y + dx * sx, z: z + sz, tx: c.x + dx * 5, ty: c.y + dy * 5, tz: lerp(m.z, HGT(c.x + dx * 12, c.y + dy * 12), 0.5) + 1.15, fov: fov };
+  }
+  // roadside TV camera for the demo and for the spare tile
+  function tvCam(p, now) {
+    var c = p.car, seg = Math.floor(c.prog / 85), k = trackPoint(seg * 85 + 62), sg = seg % 2 ? 1 : -1, o = sg * (T.w[k.i] + CFG.VERGE - 0.6), x = k.x + T.nx[k.i] * o, y = k.y + T.ny[k.i] * o, d = Math.hypot(c.x - x, c.y - y);
+    return { x: x, y: y, z: HGT(x, y) + (seg % 3 ? 1.7 : 4.6), tx: c.x, ty: c.y, tz: HGT(c.x, c.y) + 0.8, fov: clamp(2 * Math.atan(5.2 / Math.max(4, d)) * 180 / Math.PI, 13, 62) };
+  }
+  var demoSw = 0;
+  function rallyViews(now, dt) {
+    var hs = cars.filter(function (p) { return !p.cpu && p.car; }), out = [], o = order();
+    if (!hs.length) { var ld = o[0]; demoSw = Math.floor(now / 9000) % 3; var q = o[Math.min(o.length - 1, demoSw)]; return [{ x: 0, y: 0, w: 1, h: 1, p: q, cam: Math.floor(now / 9000) % 2 ? tvCam(q, now) : chaseCam(q, dt, VW / VH) }]; }
+    hs.sort(function (a, b) { return a.slot - b.slot; });
+    var L = layout(hs.length), w = 1 / L[0], h = 1 / L[1], as = VW * w / (VH * h);
+    hs.forEach(function (p, i) { out.push({ x: (i % L[0]) * w, y: Math.floor(i / L[0]) * h, w: w, h: h, p: p, me: p.car.fin != null && S.raceT - p.car.fin > 1.5 ? null : p.slot, cam: p.car.fin != null && S.raceT - p.car.fin > 1.5 ? tvCam(p, now) : chaseCam(p, dt, as) }); });
+    if (L[0] * L[1] > hs.length) { var t = o.filter(function (p) { return p.car.fin == null; })[0] || o[0]; out.push({ x: (hs.length % L[0]) * w, y: Math.floor(hs.length / L[0]) * h, w: w, h: h, p: t, tv: true, cam: tvCam(t, now) }); }
+    return out;
+  }
+  function motionStats(c, dt) {   // body roll / pitch for the battle cars
+    if (S.mode === 0 || dt <= 0) return; var v = Math.hypot(c.vx, c.vy), dh = angNorm(c.h - (c.hp == null ? c.h : c.hp)) / dt; c.hp = c.h; c.latA = clamp(dh, -3, 3) * v * 0.32; c.lonA = clamp((v - (c.vp || v)) / dt, -12, 12); c.vp = v; c.rw = T.w[c.idx];
+  }
+  function render3d(now) {
+    var dt = Math.min(0.1, V3.dt || 0.016); if (!T) return; set3dTrack();
+    var isR = S.mode === 0 && S.phase !== "lobby" && S.phase !== "results", views;
+    if (V3.peek) views = [{ x: 0, y: 0, w: 1, h: 1, cam: V3.peek }];
+    else if (V3.idle) views = [{ x: 0, y: 0, w: 1, h: 1, cam: V3.idle }];
+    else if (isR) views = rallyViews(now, dt);
+    else { if (!cam.c3) updateCamera(0, true); var c3 = cam.c3 || { x: 0, y: 50, z: 80, tx: 0, ty: 0, tz: 0, fov: 44 }, k = shakeAmt * 0.018; views = [{ x: 0, y: 0, w: 1, h: 1, cam: k ? { x: c3.x + rnd(-k, k), y: c3.y + rnd(-k, k), z: c3.z, tx: c3.tx + rnd(-k, k), ty: c3.ty + rnd(-k, k), tz: c3.tz, fov: c3.fov } : c3 }]; }
+    RV = views;
+    var list = []; cars.forEach(function (p) { var c = p.car; if (!c || !c.alive) return; motionStats(c, dt); c.rw = T.w[c.idx]; list.push({ p: p, c: c, brake: isR ? c.brk || S.phase === "countdown" : p.inp.b && !p.cpu }); });
+    var hide = null; if (isR && views.length === 1 && views[0].p && views[0].p.view === 2 && !views[0].p.cpu) hide = views[0].p;
+    if (hide) list = list.filter(function (o) { return o.p !== hide; });
+    LK3D.frame({ T: T, mode: isR ? "rally" : "battle", cond: S.phase === "lobby" || S.phase === "results" ? (S.phase === "results" ? S.cond : S.wx ? S.wx - 1 : 0) : S.cond, cars: list, parts: parts, rockets: rockets, oils: oils, views: views, now: now, dt: dt, W: VW, H: VH });
+    g.setTransform(DPR, 0, 0, DPR, 0, 0); g.clearRect(0, 0, VW, VH);
+    if (V3.idle || V3.peek) return;
+    if (isR) { views.forEach(function (v) { drawRallyHud(v, now); }); drawSplits(views); engineSound(views); }
+    else overlays(now, 10);
+  }
+  function engineSound(views) {
+    if (!window.LKSound || !LKSound.engines) return; if (S.phase !== "race" && S.phase !== "countdown") { LKSound.engines([]); return; }
+    LKSound.engines(views.filter(function (v) { return v.p && !v.tv; }).slice(0, 4).map(function (v) { var c = v.p.car, q = gearOf(c.spd || 0); return { rpm: S.phase === "countdown" ? 0.30 + 0.16 * Math.sin(performance.now() / 160) : q.rpm, gas: c.gas || 0, slip: c.off ? 0 : clamp(((c.slip || 0) - 0.13) * 4, 0, 1), rough: c.off ? Math.min(1, (c.spd || 0) / 20) : 0, x: (v.x + v.w / 2) * 2 - 1 }; }));
+  }
+  var GEARS = [0, 11, 18.5, 26, 33.5, 41, 52];
+  function gearOf(v) { var g1 = 1; while (g1 < 6 && v > GEARS[g1]) g1++; var lo = g1 === 1 ? 0 : GEARS[g1 - 1] * 0.62, r = (v - lo) / (GEARS[g1] - lo); return { g: g1, rpm: clamp(0.26 + 0.74 * r, 0.2, 1) }; }
+
+  // Lobby background: slow helicopter flight over the voted track
+  function idle3d(now) {
+    var p = trackPoint(idleT * 11), q = trackPoint(idleT * 11 + 55), i = V3.idleC, z = HGT(p.x, p.y) + 26, t = { x: p.x - T.nx[p.i] * 10, y: p.y - T.ny[p.i] * 10, z: z, tx: q.x, ty: q.y, tz: HGT(q.x, q.y) + 2, fov: 52 };
+    if (!i || V3.idleTi !== T.ti || Math.hypot(i.x - t.x, i.y - t.y) > 200) { i = V3.idleC = t; V3.idleTi = T.ti; } else for (var k in t) i[k] += (t[k] - i[k]) * 0.03;
+    V3.idle = i; render3d(now); V3.idle = null;
+  }
+
+  // ------------------------------------------------------------------ per-driver HUD
+  function font(px, w) { g.font = (w || 700) + " " + Math.round(px) + "px Fredoka, system-ui, sans-serif"; }
+  function glassBox(x, y, w, h, r) { g.fillStyle = "rgba(10,18,30,0.62)"; rr(x, y, w, h, r); g.fill(); }
+  function noteColor(s) { return ["#ff3b4e", "#ff5a3c", "#ff8a2b", "#ffb52b", "#ffe04a", "#a8e65a", "#5df09a"][s]; }
+  function drawNote(x, y, sz, n, dist) {
+    glassBox(x - sz * 0.9, y, sz * 1.8, sz * 1.72, sz * 0.24); g.save(); g.translate(x, y + sz * 0.62); g.scale(n.dir, 1); g.lineCap = "round"; g.lineJoin = "round"; g.strokeStyle = noteColor(n.sev); g.lineWidth = sz * 0.15;
+    var s = sz * 0.4, bend = [1, 0.95, 0.85, 0.7, 0.5, 0.36, 0.22][n.sev]; g.beginPath();
+    if (n.sev === 0) { g.moveTo(-s * 0.7, s); g.lineTo(-s * 0.7, -s * 0.2); g.arc(0, -s * 0.2, s * 0.7, Math.PI, 0); g.lineTo(s * 0.7, s * 0.6); g.stroke(); arrowHead(s * 0.7, s * 0.75, Math.PI / 2, s * 0.55); }
+    else { var ex = s * (0.35 + bend * 0.65), ey = -s * (1.05 - bend * 0.75), a = Math.atan2(ey + s * 0.1, ex); g.moveTo(-s * 0.45, s); g.quadraticCurveTo(-s * 0.45, -s * 0.35 * (1.3 - bend * 0.4), ex, ey); g.stroke(); arrowHead(ex + Math.cos(a) * s * 0.12, ey + Math.sin(a) * s * 0.12, lerp(-Math.PI / 2, 0, bend), s * 0.6); }
+    g.restore(); g.lineCap = "butt"; g.textAlign = "center"; g.textBaseline = "middle"; font(sz * 0.42); g.fillStyle = noteColor(n.sev); g.fillText(n.sev === 0 ? "HAIRPIN" : (n.dir > 0 ? "R" : "L") + n.sev, x, y + sz * 1.24); font(sz * 0.26, 600); g.fillStyle = "#fff"; g.fillText(dist > 8 ? Math.round(dist / 10) * 10 + " m" : "NOW", x, y + sz * 1.54);
+  }
+  function arrowHead(x, y, a, s) { g.save(); g.translate(x, y); g.rotate(a); g.fillStyle = g.strokeStyle; g.beginPath(); g.moveTo(s, 0); g.lineTo(-s * 0.25, -s * 0.68); g.lineTo(-s * 0.25, s * 0.68); g.closePath(); g.fill(); g.restore(); }
+  var said = {};
+  function drawRallyHud(v, now) {
+    var X = v.x * VW, Y = v.y * VH, W = v.w * VW, H = v.h * VH, p = v.p, c = p.car, u = Math.min(H / 100, W / 130), pr = projector(v.cam, W, H, X, Y); if (!c) return;
+    g.save(); g.beginPath(); g.rect(X, Y, W, H); g.clip();
+    // names over the other cars
+    cars.forEach(function (q) { if (q === p && !v.tv || !q.car) return; var d = pr(q.car.x, q.car.y, HGT(q.car.x, q.car.y) + 2.0); if (!d.on || d.d > 95 || d.d < 3) return; var f = clamp(u * 2.7 * (1.25 - d.d / 140), 9, 26); font(f); g.globalAlpha = clamp((95 - d.d) / 30, 0, 0.95); g.textBaseline = "middle"; tag(d.x, d.y - f, q.name, q.color, "#fff", f, false, true); g.globalAlpha = 1; });
+    var pad = u * 2.4, split = v.w < 0.99, mir = split && v.x > 0.01, bx = mir ? X + W - pad - u * 34 : X + pad;
+    // position + name
+    var pos = c.pos || 1; glassBox(bx, Y + pad, u * 34, u * 15, u * 2.6); g.fillStyle = p.color; rr(bx, Y + pad, u * 1.6, u * 15, u * 0.8); g.fill();
+    g.textAlign = "left"; g.textBaseline = "alphabetic"; font(u * 11); g.fillStyle = pos === 1 ? "#ffcf4a" : "#fff"; g.fillText(pos, bx + u * 3.4, Y + pad + u * 11.4); var pw = g.measureText(String(pos)).width; font(u * 3.6, 600); g.fillStyle = "rgba(225,235,248,.8)"; g.fillText("/" + cars.length, bx + u * 4 + pw, Y + pad + u * 11.4);
+    font(u * 3.5); g.fillStyle = "#fff"; g.save(); g.beginPath(); g.rect(bx + u * 15.5, Y, u * 18, H); g.clip(); g.fillText(v.tv ? "TV · " + p.name : p.name, bx + u * 15.8, Y + pad + u * 6); g.restore(); font(u * 3.1, 600); g.fillStyle = "rgba(225,235,248,.8)"; g.fillText(c.fin != null ? "FINISHED" : "LAP " + clamp(c.lapN + 1 || 1, 1, S.laps) + "/" + S.laps, bx + u * 15.8, Y + pad + u * 11.2);
+    // lap time
+    var cur = c.fin != null ? c.fin : S.raceT; var tx0 = split ? (mir ? X + W - pad : X + pad) : X + W - pad, ty0 = split ? Y + pad + u * 23.5 : Y + pad; g.textAlign = split && !mir ? "left" : "right"; font(u * 5.4); g.textBaseline = "alphabetic"; g.lineWidth = u * 0.9; g.strokeStyle = "rgba(8,14,24,.65)"; g.lineJoin = "round"; var tt = fmtMs(cur); g.strokeText(tt, tx0, ty0 + u * 5.4); g.fillStyle = "#fff"; g.fillText(tt, tx0, ty0 + u * 5.4);
+    if (c.best != null) { font(u * 2.9, 600); var bt = "Best lap " + fmtMs(c.best); g.strokeText(bt, tx0, ty0 + u * 9.6); g.fillStyle = "#ffcf4a"; g.fillText(bt, tx0, ty0 + u * 9.6); }
+    // street sign
+    var st = T.street[c.idx]; if (st) { font(u * 3); g.textAlign = "left"; g.textBaseline = "middle"; var sw = g.measureText(st).width + u * 4, sx = mir ? X + W - pad - sw : X + pad; g.fillStyle = "#1259b8"; rr(sx, Y + pad + u * 16.6, sw, u * 5.4, u * 1); g.fill(); g.strokeStyle = "#fff"; g.lineWidth = u * 0.35; rr(sx + u * 0.5, Y + pad + u * 17.1, sw - u, u * 4.4, u * 0.7); g.stroke(); g.fillStyle = "#fff"; g.fillText(st, sx + u * 2, Y + pad + u * 19.5); }
+    if (!v.tv && c.fin == null) {
+      // speed and gear
+      var sp = Math.round((c.spd || 0) * 3.6), q = gearOf(c.spd || 0), cx = split && !mir ? X + pad + u * 12 : X + W - pad - u * 12, cy = Y + H - pad - u * 11.5, R0 = u * 11.5; g.fillStyle = "rgba(10,18,30,0.6)"; g.beginPath(); g.arc(cx, cy, R0 * 1.06, 0, 6.283); g.fill();
+      g.lineWidth = u * 1.5; g.strokeStyle = "rgba(255,255,255,.16)"; g.beginPath(); g.arc(cx, cy, R0 * 0.86, 2.36, 7.07); g.stroke(); var rp = S.phase === "countdown" ? 0.3 : q.rpm; g.strokeStyle = rp > 0.93 ? "#ff3b4e" : "#ffcf4a"; g.beginPath(); g.arc(cx, cy, R0 * 0.86, 2.36, 2.36 + 4.71 * rp); g.stroke();
+      g.textAlign = "center"; g.textBaseline = "middle"; g.fillStyle = "#fff"; font(u * 8.4); g.fillText(sp, cx, cy - u * 0.6); font(u * 2.5, 600); g.fillStyle = "rgba(225,235,248,.75)"; g.fillText("km/h", cx, cy + u * 4.6); font(u * 3.8); g.fillStyle = "#ffcf4a"; g.fillText(q.g, cx, cy + u * 8.4);
+      // pace note
+      var s = ((c.prog % T.L) + T.L) % T.L, best = null, bd = 1e9; T.notes.forEach(function (n) { var d = n.s - s; if (d < -T.L / 2) d += T.L; var inside = s >= n.s && s < n.s + (n.e - n.s) * 0.5; if (inside) { best = n; bd = 0; } else if (d > 0 && d < bd) { bd = d; best = n; } });
+      if (best && bd < 60 + (c.spd || 0) * 3.4) drawNote(X + W / 2, Y + (cars.length && v.y === 0 && v.w > 0.6 ? pad : pad), u * (v.w > 0.6 ? 11 : 10), best, bd), speak(p, best, bd);
+      // wrong way / big messages
+      if (c.wrongT > 0.6) big("WRONG WAY", "#ff3b4e"); else if (c.lapShow > 0 && c.lastLap) big("Lap " + c.lapN + "  " + fmtMs(c.lastLap), "#ffcf4a");
+    }
+    if (c.fin != null && !v.tv) { big(ord(c.place) + " · " + fmtMs(c.fin), c.place === 1 ? "#ffcf4a" : "#fff"); }
+    else if (S.firstFin && S.cd != null && !v.tv) { g.textAlign = "center"; g.textBaseline = "middle"; font(u * 4); var ct = "Finish within " + Math.max(0, Math.ceil(S.cd)) + " s"; g.lineWidth = u; g.strokeStyle = "rgba(8,14,24,.7)"; g.strokeText(ct, X + W / 2, Y + H - pad - u * 3); g.fillStyle = "#ff8a80"; g.fillText(ct, X + W / 2, Y + H - pad - u * 3); }
+    g.restore();
+    function big(t, col) { g.textAlign = "center"; g.textBaseline = "middle"; font(u * 9); g.lineWidth = u * 1.6; g.lineJoin = "round"; g.strokeStyle = "rgba(8,14,24,.75)"; g.strokeText(t, X + W / 2, Y + H * 0.36); g.fillStyle = col; g.fillText(t, X + W / 2, Y + H * 0.36); }
+  }
+  // co-driver voice, only when one person is driving (several would talk over each other)
+  function speak(p, n, d) {
+    if (p.cpu || TEST || !window.speechSynthesis || humans().length !== 1 || !(window.LKSound && LKSound.on && LKSound.on())) return; var c = p.car, key = c.lapN + ":" + n.s; if (said.k === key || d > 25 + (c.spd || 0) * 2.6 || d < 5) return; said.k = key;
+    try { var m = new SpeechSynthesisUtterance((n.sev === 0 ? "hairpin " : "") + (n.dir > 0 ? "right " : "left ") + (n.sev ? ["", "one", "two", "three", "four", "five", "six"][n.sev] : "")); m.lang = "en-GB"; m.rate = 1.35; m.volume = 0.9; speechSynthesis.cancel(); speechSynthesis.speak(m); } catch (e) {}
+  }
+  function drawSplits(vs) { if (vs.length < 2) return; g.fillStyle = "#0a111c"; vs.forEach(function (v) { if (v.x > 0) g.fillRect(v.x * VW - 2, v.y * VH, 4, v.h * VH); if (v.y > 0) g.fillRect(v.x * VW, v.y * VH - 2, v.w * VW, 4); }); }
+  var rhLast = "";
+  function renderRallyHud() {
+    var n = RV.filter(function (v) { return !v.tv; }).length, one = n <= 1, key = "R" + n; if (key !== rhLast) { rhLast = key; $("clockBox").classList.add("hidden"); $("street").classList.add("hidden"); $("standings").classList.toggle("hidden", !one); $("standings").classList.toggle("one", one); $("minimap").classList.toggle("mid", n > 2); $("minimap").classList.toggle("hidden", n > 4); hudLast = ""; streetLast = ""; }
+    if (!one) return; var o = order(), ld = o[0].car.prog, h = '<div class="shead">STANDINGS</div>' + o.map(function (p, i) { var c = p.car, gap = c.fin != null ? fmtMs(c.fin) : i === 0 ? "leader" : "+" + Math.max(0, Math.round(ld - c.prog)) + " m"; return '<div class="srow"><span class="swins pl">' + (i + 1) + '</span><span class="sdot" style="background:' + p.color + '"></span><span class="sname">' + esc(p.name) + '</span><span class="sgap">' + gap + "</span></div>"; }).join("");
+    if (h !== hudLast) { hudLast = h; $("standings").innerHTML = h; }
+  }
+  function leaveRallyHud() { rhLast = ""; hudLast = ""; ["clockBox", "standings", "minimap"].forEach(function (i) { $(i).classList.remove("hidden", "mid", "one"); }); }
+
   // ------------------------------------------------------------------ minimap
   var mini = $("minimap"), mg = mini.getContext("2d"), miniT = null;
   function buildMinimap() {
@@ -1644,7 +2051,7 @@
     mg.strokeStyle = "#4d535c"; mg.lineWidth = 9 / m.sc * 0.55; mg.stroke(T.center);
     // camera box
     var s = scale(), hw = VW / 2 / s, hh = VH / 2 / s;
-    mg.strokeStyle = "rgba(255,207,74,0.9)"; mg.lineWidth = 2 / m.sc; mg.strokeRect(cam.x - hw, cam.y - hh, hw * 2, hh * 2);
+    if (!V3.on) { mg.strokeStyle = "rgba(255,207,74,0.9)"; mg.lineWidth = 2 / m.sc; mg.strokeRect(cam.x - hw, cam.y - hh, hw * 2, hh * 2); }
     var p0 = T.pts[0];
     mg.fillStyle = "#fff"; mg.beginPath(); mg.arc(p0[0], p0[1], 5 / m.sc, 0, 6.283); mg.fill();
     cars.forEach(function (p) {
@@ -1691,6 +2098,7 @@
     el.classList.remove("hidden", "flip"); void el.offsetWidth; el.classList.add("flip");
   }
   function renderHud() {
+    if (rally()) { renderRallyHud(); return; }
     renderStreet();
     var timeTxt = S.phase === "race" || S.phase === "heatend" || S.phase === "countdown" ? (S.timeLeft > 0 ? fmtTime(S.timeLeft) : "FINAL HEAT") : "";
     var rowsH = cars.slice().sort(function (a, b) { return (b.wins - a.wins) || (a.slot - b.slot); }).map(function (p) {
@@ -1715,36 +2123,36 @@
     ov.classList.remove("off");
     var hs = humans(), host = hostOf(), counts = computeNext();
     var h = "";
-    h += '<div class="ptop"><div class="logo"><div class="lt">LAAGRI<span>KARTS</span></div><div class="ls">KART BATTLES ON THE REAL STREETS OF LAAGRI · SAUE VALD</div></div>';
+    h += '<div class="ptop"><div class="logo"><div class="lt">LAAGRI<span>RALLY</span></div><div class="ls">3D RALLY ON THE REAL STREETS OF LAAGRI · SAUE VALD</div></div>';
     h += '<div class="join"><div class="lbl">Join on your phone</div><div class="url">airconsole.com</div><div class="code">' + (airCode ? esc(airCode.replace(/(\d{3})(\d{3})(\d*)/, "$1 $2 $3").trim()) : "…") + "</div></div></div>";
     if (S.phase === "results" && S.results) {
       var rws = S.results.rows, w0 = rws[0];
-      var hasW = w0 && w0.wins > 0;
-      h += '<div class="results"><div class="champ">' + LK.ICONS.trophy + '<div><div class="ct">' + (hasW ? esc(w0.name) + " wins the battle!" : "Battle over") + '</div><div class="cs">' + esc(LK.TRACKS[S.results.track].name) + (hasW ? " · " + w0.wins + " heat win" + (w0.wins > 1 ? "s" : "") : " · no heat was finished") + "</div></div></div>";
-      var tie = rws.length > 1 && rws[0].wins === rws[1].wins && rws[0].wins > 0;
+      var hasW = w0 && (S.results.rally || w0.wins > 0), rr3 = S.results.rally;
+      h += '<div class="results"><div class="champ">' + LK.ICONS.trophy + '<div><div class="ct">' + (hasW ? esc(w0.name) + (rr3 ? " wins the rally!" : " wins the battle!") : "Battle over") + '</div><div class="cs">' + esc(LK.TRACKS[S.results.track].name) + (rr3 ? " · " + S.results.laps + (S.results.laps > 1 ? " laps · " : " lap · ") + LK.CONDS[S.results.cond].name + (S.results.record ? "<br><b>" + esc(S.results.record) + "</b>" : "") : hasW ? " · " + w0.wins + " heat win" + (w0.wins > 1 ? "s" : "") : " · no heat was finished") + "</div></div></div>";
+      var tie = !rr3 && rws.length > 1 && rws[0].wins === rws[1].wins && rws[0].wins > 0;
       if (tie) h = h.replace(/<\/div><\/div><\/div>$/, " · tie broken by cars outlasted</div></div></div>");
       h += '<div class="rlist">' + rws.map(function (r) {
         var tied = rws.some(function (q) { return q !== r && q.wins === r.wins; });
-        return '<div class="rrow' + (r.place === 1 ? " first" : "") + '"><div class="rpl">' + r.place + '</div><div class="rcar">' + LK.carSvg(r.color, "#00000055") + '</div><div class="rname">' + esc(r.name) + (r.cpu ? ' <span class="cpu">CPU</span>' : "") + '</div><div class="rw">' + r.wins + (tied ? '<span class="rs"> · ' + r.surv + "</span>" : "") + "</div></div>";
+        return '<div class="rrow' + (r.place === 1 ? " first" : "") + '"><div class="rpl">' + r.place + '</div><div class="rcar">' + LK.carSvg(r.color, "#00000055") + '</div><div class="rname">' + esc(r.name) + (r.cpu ? ' <span class="cpu">CPU</span>' : "") + '</div><div class="rw">' + (rr3 ? r.txt : r.wins) + (tied && !rr3 ? '<span class="rs"> · ' + r.surv + "</span>" : "") + "</div></div>";
       }).join("") + "</div></div>";
     }
     h += '<div class="lobby"><div class="col players"><div class="lbl">Drivers ' + hs.length + "/" + LK.MAX_PLAYERS + "</div><div class=\"pgrid" + (hs.length > 4 ? " dense" : "") + "\">";
     for (var i = 0; i < Math.max(4, hs.length); i++) {
       var p = hs[i];
-      if (p) h += '<div class="pcard' + (p.ready ? " ready" : "") + '" style="--pc:' + p.color + '"><div class="pcar">' + LK.carSvg(p.color, p.dark) + '</div><div class="pinfo"><div class="pname">' + esc(p.name) + (p === host ? ' <span class="crown">HOST</span>' : "") + '</div><div class="pstat">' + (p.ready ? "READY" : "not ready") + (p.battleWins ? " · " + p.battleWins + " battle win" + (p.battleWins > 1 ? "s" : "") : "") + "</div></div></div>";
+      if (p) h += '<div class="pcard' + (p.ready ? " ready" : "") + '" style="--pc:' + p.color + '"><div class="pcar">' + LK.carSvg(p.color, p.dark) + '</div><div class="pinfo"><div class="pname">' + esc(p.name) + (p === host ? ' <span class="crown">HOST</span>' : "") + '</div><div class="pstat">' + (p.ready ? "READY" : "not ready") + (p.battleWins ? " · " + p.battleWins + " win" + (p.battleWins > 1 ? "s" : "") : "") + "</div></div></div>";
       else h += '<div class="pcard empty"><div class="pinfo"><div class="pname">Waiting…</div><div class="pstat">join with your phone</div></div></div>';
     }
     h += "</div></div>";
     h += '<div class="col tracks"><div class="lbl">Track vote</div>';
     LK.TRACKS.forEach(function (t, i) {
-      h += '<div class="tcard' + (i === S.nextTrack ? " next" : "") + '" style="--tc:' + t.color + '"><canvas class="tprev" data-i="' + i + '" width="160" height="110"></canvas><div class="tinfo"><div class="tname">' + esc(t.name) + '</div><div class="tdesc">' + esc(t.short) + '</div></div><div class="tvotes">' + counts[i] + "</div>" + (i === S.nextTrack ? '<div class="tnext">NEXT</div>' : "") + "</div>";
+      h += '<div class="tcard' + (i === S.nextTrack ? " next" : "") + '" style="--tc:' + t.color + '"><canvas class="tprev" data-i="' + i + '" width="160" height="110"></canvas><div class="tinfo"><div class="tname">' + esc(t.name) + '</div><div class="tdesc">' + esc(t.short) + (S.mode === 0 && REC[t.key] ? ' <span class="rec">Lap record ' + fmtMs(REC[t.key].t) + " · " + esc(REC[t.key].n) + "</span>" : "") + '</div></div><div class="tvotes">' + counts[i] + "</div>" + (i === S.nextTrack ? '<div class="tnext">NEXT</div>' : "") + "</div>";
     });
     var cpuTxt = ["CPU drivers off", "CPU drivers fill to 4", "CPU drivers fill to 8"][S.cpuMode];
-    h += '<div class="settings">Battle ' + LK.LENGTHS[S.lenIdx] + " min · " + cpuTxt + (host ? ' <span class="muted">(host ' + esc(host.name) + " can change)</span>" : "") + "</div></div></div>";
+    h += '<div class="modes2"><div class="m2' + (S.mode === 0 ? " on" : "") + '"><b>RALLY</b>Split screen, laps, real handling</div><div class="m2' + (S.mode === 1 ? " on" : "") + '"><b>BATTLE</b>Items, last car on screen wins</div></div><div class="settings">' + (S.mode === 0 ? LAPS[S.lenIdx] + (LAPS[S.lenIdx] > 1 ? " laps" : " lap") : "Battle " + LK.LENGTHS[S.lenIdx] + " min") + " · " + LK.WX[S.wx] + " · " + cpuTxt + (host ? ' <span class="muted">(host ' + esc(host.name) + " can change)</span>" : "") + "</div></div></div>";
     var need = minHumans();
-    var msg = hs.length < need ? "Need at least " + need + " drivers — or let the host turn on CPU drivers" : (hs.every(function (q) { return q.ready; }) ? "Starting…" : "Everyone taps READY on the phone to start");
-    h += '<div class="pfoot"><div class="how"><b>Drive:</b> cars go by themselves — steer ◀ ▶, BRAKE for tight corners, BOOST fires your item from the <b>?</b> boxes. Stay on the TV: fall off the screen and you are out. Last car on screen wins the heat.</div><div class="msg">' + msg + "</div></div>";
-    h += '<div class="osm">Aerial photo: Ortofoto © Maa- ja Ruumiamet (open data licence) · Streets &amp; places © OpenStreetMap contributors (ODbL)</div>';
+    var msg = V3.state === "loading" ? "Loading the 3D town…" : hs.length < need ? "Need at least " + need + " drivers — or let the host turn on CPU drivers" : (hs.every(function (q) { return q.ready; }) ? "Starting…" : "Everyone taps READY on the phone to start");
+    h += '<div class="pfoot"><div class="how">' + (S.mode === 0 ? "<b>Rally:</b> the car accelerates by itself. Slide your thumb to steer, <b>BRAKE</b> before the corner, <b>HANDBRAKE</b> to swing the tail round. Follow the pace notes: 1 = very tight, 6 = nearly flat." : "<b>Battle:</b> steer, BRAKE for tight corners, BOOST fires your item from the <b>?</b> boxes. Fall off the TV and you are out. Last car on screen wins the heat.") + '</div><div class="msg">' + msg + "</div></div>";
+    h += '<div class="osm">Aerial photo, terrain, buildings and tree heights: Maa- ja Ruumiamet open data (2026) · Streets &amp; places © OpenStreetMap contributors (ODbL)</div>';
     $("panel").innerHTML = h;
     Array.prototype.forEach.call(document.querySelectorAll(".tprev"), function (cv) { drawTrackPreview(cv, +cv.getAttribute("data-i")); });
   }
@@ -1777,9 +2185,11 @@
   function frame(now) {
     var dt = Math.min(0.1, (now - last) / 1000); last = now;
     var steps = 0;
+    autoQuality(dt);
     acc += dt * SIMSPEED;
-    while (acc >= DT && steps < 40) { tick(DT); acc -= DT; steps++; }
-    if (steps >= 40) acc = 0;
+    while (acc >= DT && steps < (TEST ? 200 : 40)) { tick(DT); acc -= DT; steps++; }
+    if (steps >= (TEST ? 200 : 40)) acc = 0;
+    V3.dt = dt;
     if (T && (S.phase === "countdown" || S.phase === "race" || S.phase === "heatend")) {
       render(now); drawMinimap(); renderHud();
     } else {
@@ -1794,7 +2204,7 @@
       var n = Math.ceil(S.phaseT);
       if (n !== lastCount && n > 0) { lastCount = n; showCount(String(n)); sfx("beep"); }
       cars.forEach(function (p) { if (p.car) { p.car.vx = 0; p.car.vy = 0; } });
-      updateCamera(dt, false);
+      if (rally()) { rallyIdle(dt); } else updateCamera(dt, false);
       if (S.phaseT <= 0) {
         lastCount = -1;
         setPhase("race", 0);
@@ -1802,6 +2212,8 @@
         humans().forEach(function (p) { ev(p, "go"); });
         syncAll();
       }
+    } else if (S.phase === "race" && rally()) {
+      tickRally(dt);
     } else if (S.phase === "race") {
       S.heatTime += dt;
       if (S.timeLeft > 0) {
@@ -1844,8 +2256,9 @@
   var idleT = 0;
   function renderIdle(now) {
     var ti = S.phase === "results" && S.results ? S.results.track : S.nextTrack;
-    if (!T || T.ti !== ti) { buildTrack(ti); prefetchTrack(T); }
-    idleT += 1 / 60;
+    if (!T || T.ti !== ti) { buildTrack(ti); if (!V3.on) prefetchTrack(T); }
+    idleT += Math.min(0.05, V3.dt || 1 / 60);
+    if (V3.on && !S.peek) { idle3d(now); return; }
     if (S.peek) { if (!T || T.ti !== (S.peek[3] || 0)) { buildTrack(S.peek[3] || 0); prefetchTrack(T); } cam.x = S.peek[0]; cam.y = S.peek[1]; cam.zoom = S.peek[2] || 1; cam.viewH = CFG.viewH / cam.zoom; render(now); return; }
     var p = trackPoint(idleT * 14);
     cam.x += (p.x - cam.x) * 0.05; cam.y += (p.y - cam.y) * 0.05; cam.viewH = 95; cam.zoom = CFG.viewH / cam.viewH;
@@ -1854,10 +2267,12 @@
   }
 
   // ------------------------------------------------------------------ boot
+  init3d();
   renderPanel();
   // ?demo=1 : CPU-only attract mode (no phones needed)
   if (QS.demo && QS.demo !== "0") {
-    var demoStart = function () { if (humans().length) return; S.cpuMode = 2; S.lenIdx = 0; S.nextTrack = (+QS.track || 0) % LK.TRACKS.length; startBattle(); };
+    if (QS.mode) S.mode = QS.mode === "battle" ? 1 : 0; if (QS.wx) S.wx = clamp(+QS.wx || 0, 0, 4);
+    var demoStart = function () { if (humans().length) return; if (V3.state === "loading") { setTimeout(demoStart, 300); return; } S.cpuMode = 2; S.lenIdx = 0; S.nextTrack = (+QS.track || 0) % LK.TRACKS.length; startBattle(); };
     setTimeout(demoStart, 1500);
     setInterval(function () { if (S.phase === "results" && !humans().length) { S.nextTrack = (S.trackIdx + 1) % LK.TRACKS.length; demoStart(); } }, 8000);
   }
@@ -1865,7 +2280,7 @@
 
   if (TEST) {
     window.__lk = {
-      S: S, CFG: CFG, players: players, DBG: DBG, get cars() { return cars; }, get T() { return T; }, cam: cam,
+      S: S, CFG: CFG, players: players, DBG: DBG, get cars() { return cars; }, get T() { return T; }, cam: cam, V3: V3, RC: RC, rally: rally, projector: projector, views: function () { return RV; }, setPeek3: function (c) { V3.peek = c; }, tick: tick, startBattle: startBattle, onMessage: onMessage, order: order,
       buildTrack: buildTrack, trackPoint: trackPoint, MAP: MAP, peek: function (x, y, z, ti) { S.peek = x == null ? null : [x, y, z, ti]; }, giveItem: function (i, k) { var p = players[i]; p.item = k; sync(p); ev(p, "item", { item: k }); },
       fps: function () { return 0; }
     };

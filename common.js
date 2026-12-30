@@ -1,4 +1,4 @@
-/* Laagri Karts — shared definitions for the TV screen and the phone controller. */
+/* Laagri Rally — shared definitions for the TV screen and the phone controller. */
 (function (root) {
   "use strict";
 
@@ -17,17 +17,22 @@
 
   // One colour per player slot
   LK.SLOTS = [
-    { color: "#ff4d5e", dark: "#b3202f", name: "Red" },
-    { color: "#3d8bff", dark: "#1f56b3", name: "Blue" },
-    { color: "#ffd23f", dark: "#c2961a", name: "Yellow" },
-    { color: "#2ed573", dark: "#17924b", name: "Green" },
-    { color: "#a55eea", dark: "#6c33a6", name: "Purple" },
-    { color: "#ff9f43", dark: "#c26a17", name: "Orange" },
-    { color: "#2bd9d9", dark: "#159494", name: "Cyan" },
-    { color: "#ff6fae", dark: "#c23c78", name: "Pink" }
+    { color: "#ff4d5e", dark: "#b3202f", accent: "#ffffff", name: "Red" },
+    { color: "#3d8bff", dark: "#1f56b3", accent: "#ffe14d", name: "Blue" },
+    { color: "#ffd23f", dark: "#c2961a", accent: "#1d2733", name: "Yellow" },
+    { color: "#2ed573", dark: "#17924b", accent: "#0b2e1b", name: "Green" },
+    { color: "#a55eea", dark: "#6c33a6", accent: "#ffd23f", name: "Purple" },
+    { color: "#ff9f43", dark: "#c26a17", accent: "#1d2733", name: "Orange" },
+    { color: "#2bd9d9", dark: "#159494", accent: "#ffffff", name: "Cyan" },
+    { color: "#ff6fae", dark: "#c23c78", accent: "#5b1236", name: "Pink" }
   ];
 
   LK.CPU_NAMES = ["Tõnu", "Malle", "Jüri", "Kalle", "Maie", "Tiit", "Vello", "Sirje"];
+
+  // Weather of a race, and what the host can choose
+  LK.CONDS = [{ name: "Summer day" }, { name: "Evening sun" }, { name: "Night stage" }, { name: "Winter snow" }];
+  LK.WX = ["Surprise weather", "Summer day", "Evening sun", "Night stage", "Winter snow"];
+  LK.MODES = ["Rally", "Battle"];
 
   // Items you can pick up from the ? boxes and fire with the BOOST button
   LK.ITEMS = {
@@ -48,6 +53,7 @@
   LK.ICONS = {
     turbo:  '<svg viewBox="0 0 24 24"><path d="M13.5 2 5 13.4h5.6L9.2 22 19 9.9h-5.8z" fill="currentColor"/></svg>',
     mega:   '<svg viewBox="0 0 24 24"><path d="M9.5 2 3 11.5h4.3L6 20l7.5-10H9.3zM17.5 4 12 12h3.6l-1.1 8L21 11h-4z" fill="currentColor"/></svg>',
+    hand: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.4" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M4.6 5.2a10 10 0 0 0 0 13.6M19.4 5.2a10 10 0 0 1 0 13.6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M10 8.6h2.6a1.9 1.9 0 0 1 0 3.8H10zM10 15.6V8.6" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
     rocket: '<svg viewBox="0 0 24 24"><path d="M12 1.5c3.2 2.4 4.8 5.8 4.8 10.2v4.6l2.7 2.8v2.4l-4.4-1.6H8.9l-4.4 1.6v-2.4l2.7-2.8v-4.6C7.2 7.3 8.8 3.9 12 1.5z" fill="currentColor"/><circle cx="12" cy="10" r="2.1" fill="#000" opacity=".35"/></svg>',
     oil:    '<svg viewBox="0 0 24 24"><path d="M12 2.5s-6.5 7.4-6.5 12A6.5 6.5 0 0 0 18.5 14.5C18.5 9.9 12 2.5 12 2.5z" fill="currentColor"/></svg>',
     shield: '<svg viewBox="0 0 24 24"><path d="M12 2 20 5v6.4c0 5-3.4 8.9-8 10.6-4.6-1.7-8-5.6-8-10.6V5z" fill="currentColor"/></svg>',
